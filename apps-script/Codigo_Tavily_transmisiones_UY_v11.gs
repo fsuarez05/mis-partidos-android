@@ -106,6 +106,14 @@ function doGet(e) {
 
     if (action === 'matchSummary') {
 
+      // Una vez habilitado Play Billing, los resúmenes deben enviarse por
+      // POST para que el token de compra no aparezca en la URL ni en logs.
+      if (playBillingEnabled_()) {
+        const billingError = new Error('La consulta de IA requiere una compra verificada y una solicitud POST.');
+        billingError.code = 'PLAY_BILLING_POST_REQUIRED';
+        throw billingError;
+      }
+
       const datosPartido = {
 
         fixtureId:
@@ -210,6 +218,9 @@ function doGet(e) {
     if (error && (error.code === 'TAVILY_DAILY_LIMIT' || error.code === 'TAVILY_MONTHLY_LIMIT')) {
       return json_({ok:false, errorCode:error.code, error:error.message, budget:error.budget});
     }
+    if (error && error.code) {
+      return json_({ok:false, errorCode:error.code, error:error.message || String(error)});
+    }
     return json_({
 
       ok: false,
@@ -225,6 +236,221 @@ function doGet(e) {
 
   }
 
+}
+
+/**
+ * Rutas POST reservadas para facturación y funciones de IA.
+ * Formato JSON: {action, token, purchaseToken, ...parámetros del partido}.
+ * El token de compra nunca se acepta desde parámetros de URL.
+ */
+function doPost(e) {
+  try {
+    const body = e && e.postData && e.postData.contents;
+    if (!body) throw playBillingError_('INVALID_POST_BODY', 'Se requiere un cuerpo JSON.');
+    let params;
+    try { params = JSON.parse(body); }
+    catch (_) { throw playBillingError_('INVALID_POST_BODY', 'El cuerpo de la solicitud no es JSON válido.'); }
+
+    const action = String(params.action || '');
+    validateAccess_(params.token);
+    if (action === 'verifyPlayPurchase') {
+      const entitlement = verificarCompraPlay_(params.purchaseToken);
+      return json_({ok:true, action:action, data:entitlement});
+    }
+    if (action === 'matchSummary') {
+      if (!playBillingEnabled_()) {
+        throw playBillingError_('PLAY_BILLING_DISABLED', 'La facturación de IA todavía no está habilitada.');
+      }
+      const datosPartido = datosPartidoDesdeParametros_(params);
+      validarDatosPartidoResumen_(datosPartido);
+      const entitlement = verificarCompraPlay_(params.purchaseToken);
+      const refresh = String(params.refresh || '').toLowerCase() === 'true';
+      // Las respuestas compartidas en la caché del servidor no generan una
+      // consulta nueva de IA y no consumen el cupo individual.
+      const cacheHit = !refresh && resumenPartidoEnCache_(datosPartido.fixtureId);
+      const uso = cacheHit
+        ? estadoUsoResumenIA_(digest_(String(params.purchaseToken || '')), playBillingConfig_().monthlyLimit, false)
+        : reservarConsultaResumenIA_(params.purchaseToken);
+      if (!uso.allowed) {
+        return json_({ok:false, errorCode:'AI_MONTHLY_LIMIT', error:'Se alcanzó el límite mensual de consultas de IA.', usage:uso});
+      }
+      const resultado = obtenerResumenPartido(datosPartido, refresh, false);
+      return json_({ok:true, action:action, data:resultado, entitlement:entitlement, usage:uso});
+    }
+    throw playBillingError_('POST_ACTION_NOT_ALLOWED', 'La acción POST no está permitida.');
+  } catch (error) {
+    if (error && error.code) return json_({ok:false, errorCode:error.code, error:error.message || String(error)});
+    return json_({ok:false, error:String(error && error.message || error)});
+  }
+}
+
+function datosPartidoDesdeParametros_(params) {
+  return {
+    fixtureId:String(params.fixtureId || ''), local:String(params.local || ''),
+    visitante:String(params.visitante || ''), pais:String(params.pais || ''),
+    competicion:String(params.competicion || ''), fecha:String(params.fecha || ''),
+    hora:String(params.hora || ''), localId:String(params.localId || ''),
+    visitanteId:String(params.visitanteId || '')
+  };
+}
+
+function validarDatosPartidoResumen_(partido) {
+  if (!partido.fixtureId) throw playBillingError_('INVALID_MATCH', 'Falta fixtureId.');
+  if (!partido.local) throw playBillingError_('INVALID_MATCH', 'Falta equipo local.');
+  if (!partido.visitante) throw playBillingError_('INVALID_MATCH', 'Falta equipo visitante.');
+  if (!partido.fecha) throw playBillingError_('INVALID_MATCH', 'Falta fecha del partido.');
+}
+
+function playBillingEnabled_() {
+  return String(PropertiesService.getScriptProperties().getProperty('PLAY_BILLING_ENABLED') || '').toLowerCase() === 'true';
+}
+
+function playBillingConfig_() {
+  const props = PropertiesService.getScriptProperties();
+  const productIds = String(props.getProperty('PLAY_SUBSCRIPTION_PRODUCT_IDS') || '')
+    .split(',').map(function(value) { return value.trim(); }).filter(Boolean);
+  const rawLimit = String(props.getProperty('AI_MONTHLY_SUMMARY_LIMIT') || '').trim();
+  const limit = Number(rawLimit);
+  if (!playBillingEnabled_()) throw playBillingError_('PLAY_BILLING_DISABLED', 'La facturación de IA todavía no está habilitada.');
+  if (!productIds.length) throw playBillingError_('PLAY_BILLING_NOT_CONFIGURED', 'Falta configurar PLAY_SUBSCRIPTION_PRODUCT_IDS.');
+  if (!rawLimit || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+    throw playBillingError_('PLAY_BILLING_NOT_CONFIGURED', 'AI_MONTHLY_SUMMARY_LIMIT debe ser un entero entre 1 y 1000.');
+  }
+  return {productIds:productIds, monthlyLimit:limit};
+}
+
+function verificarCompraPlay_(purchaseToken) {
+  const config = playBillingConfig_();
+  const token = String(purchaseToken || '').trim();
+  if (!token || token.length > 2048 || /[\r\n]/.test(token)) {
+    throw playBillingError_('INVALID_PURCHASE_TOKEN', 'El token de compra falta o no es válido.');
+  }
+
+  const hash = digest_(token);
+  const cache = CacheService.getScriptCache();
+  const cacheKey = 'play_entitlement_' + hash;
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    try {
+      const record = JSON.parse(cached);
+      if (record.verified && config.productIds.indexOf(record.productId) >= 0 && Number(record.expiryMillis) > Date.now()) {
+        return entitlementResponse_(record, config, hash);
+      }
+    } catch (_) {}
+  }
+
+  if (typeof ScriptApp === 'undefined' || !ScriptApp.getOAuthToken) {
+    throw playBillingError_('PLAY_API_NOT_AUTHORIZED', 'No se pudo obtener autorización OAuth para Google Play Developer API.');
+  }
+  let oauthToken;
+  try { oauthToken = ScriptApp.getOAuthToken(); }
+  catch (_) { throw playBillingError_('PLAY_API_NOT_AUTHORIZED', 'Apps Script no está autorizado para Google Play Developer API.'); }
+  if (!oauthToken) throw playBillingError_('PLAY_API_NOT_AUTHORIZED', 'Apps Script no está autorizado para Google Play Developer API.');
+
+  const packageName = 'uy.federico.mispartidos';
+  const url = 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications/' +
+    encodeURIComponent(packageName) + '/purchases/subscriptionsv2/tokens/' + encodeURIComponent(token);
+  let response;
+  try {
+    response = UrlFetchApp.fetch(url, {
+      method:'get', headers:{Authorization:'Bearer ' + oauthToken, Accept:'application/json'},
+      muteHttpExceptions:true
+    });
+  } catch (_) {
+    throw playBillingError_('PLAY_VERIFY_UNAVAILABLE', 'No se pudo consultar Google Play para verificar la compra.');
+  }
+  const status = response.getResponseCode();
+  let purchase;
+  try { purchase = JSON.parse(response.getContentText()); }
+  catch (_) { throw playBillingError_('PLAY_VERIFY_UNAVAILABLE', 'Google Play devolvió una respuesta inválida.'); }
+  if (status < 200 || status >= 300) {
+    throw playBillingError_(status === 404 ? 'PLAY_PURCHASE_NOT_FOUND' : 'PLAY_VERIFY_UNAVAILABLE',
+      status === 404 ? 'Google Play no encontró esta compra.' : 'Google Play no pudo verificar la compra (HTTP ' + status + ').');
+  }
+
+  const state = String(purchase.subscriptionState || '');
+  const allowedStates = ['SUBSCRIPTION_STATE_ACTIVE','SUBSCRIPTION_STATE_IN_GRACE_PERIOD','SUBSCRIPTION_STATE_CANCELED'];
+  const lineItems = Array.isArray(purchase.lineItems) ? purchase.lineItems : [];
+  const now = Date.now();
+  let selected = null;
+  for (let i = 0; i < lineItems.length; i++) {
+    const item = lineItems[i] || {};
+    const expiryMillis = Date.parse(item.expiryTime || '');
+    if (config.productIds.indexOf(String(item.productId || '')) >= 0 && Number.isFinite(expiryMillis) && expiryMillis > now) {
+      selected = {productId:String(item.productId), expiryMillis:expiryMillis};
+      break;
+    }
+  }
+  if (allowedStates.indexOf(state) < 0 || !selected) {
+    throw playBillingError_('PLAY_SUBSCRIPTION_INACTIVE', 'La suscripción no está activa o no corresponde al producto habilitado.');
+  }
+
+  const record = {
+    verified:true, state:state, productId:selected.productId,
+    expiryMillis:selected.expiryMillis,
+    acknowledgementState:String(purchase.acknowledgementState || '')
+  };
+  const cacheSeconds = Math.max(60, Math.min(Number(PropertiesService.getScriptProperties().getProperty('PLAY_ENTITLEMENT_CACHE_SECONDS')) || 300, 3600));
+  try { cache.put(cacheKey, JSON.stringify(record), cacheSeconds); } catch (_) {}
+  return entitlementResponse_(record, config, hash);
+}
+
+function entitlementResponse_(record, config, purchaseHash) {
+  const usage = estadoUsoResumenIA_(purchaseHash, config.monthlyLimit, false);
+  return {
+    verified:true, productId:record.productId, subscriptionState:record.state,
+    expiryTime:new Date(Number(record.expiryMillis)).toISOString(),
+    acknowledgementRequired:record.acknowledgementState !== 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED',
+    monthlyLimit:usage.limit, used:usage.used, remaining:Math.max(0, usage.limit - usage.used)
+  };
+}
+
+function reservarConsultaResumenIA_(purchaseToken) {
+  const config = playBillingConfig_();
+  const hash = digest_(String(purchaseToken || ''));
+  return estadoUsoResumenIA_(hash, config.monthlyLimit, true);
+}
+
+function resumenPartidoEnCache_(fixtureId) {
+  const id = String(fixtureId || '').trim();
+  if (!id) return false;
+  const cached = CacheService.getScriptCache().get('matchSummary_tavily_lite_v13_' + id);
+  if (!cached) return false;
+  try { return !!JSON.parse(cached); }
+  catch (_) { return false; }
+}
+
+function estadoUsoResumenIA_(purchaseHash, monthlyLimit, reserve) {
+  const props = PropertiesService.getScriptProperties();
+  const month = Utilities.formatDate(new Date(), 'America/Montevideo', 'yyyy-MM');
+  const monthKey = month.replace('-', '_');
+  const key = 'AI_USAGE_' + monthKey + '_' + purchaseHash;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) throw playBillingError_('AI_USAGE_BUSY', 'No se pudo reservar el cupo de IA; intentá nuevamente.');
+  try {
+    // Mantener sólo el mes actual evita que las propiedades crezcan sin límite.
+    const all = props.getProperties();
+    Object.keys(all).forEach(function(existing) {
+      if (existing.indexOf('AI_USAGE_') === 0 && existing.indexOf('AI_USAGE_' + monthKey + '_') !== 0) {
+        props.deleteProperty(existing);
+      }
+    });
+    const used = Math.max(0, Number(props.getProperty(key)) || 0);
+    if (reserve) {
+      if (used >= monthlyLimit) return {allowed:false, limit:monthlyLimit, used:used, remaining:0, month:month};
+      props.setProperty(key, String(used + 1));
+      return {allowed:true, limit:monthlyLimit, used:used + 1, remaining:monthlyLimit - used - 1, month:month};
+    }
+    return {allowed:true, limit:monthlyLimit, used:used, remaining:Math.max(0, monthlyLimit - used), month:month};
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function playBillingError_(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
 }
 
 function validateAccess_(providedToken) {
